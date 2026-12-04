@@ -33,6 +33,62 @@ constexpr uint8_t kFrame1MeanQp = 81;
 constexpr uint8_t kFrame2[] = {OBU_TEMPORAL_DELIMITER, OBU_FRAME_2};
 constexpr uint8_t kFrame2MeanQp = 81;
 
+// OBU_FRAME_2 modified with show_frame=0 and showable_frame=1.
+constexpr uint8_t kHiddenFrame2[] = {OBU_TEMPORAL_DELIMITER,
+                                     0x32,
+                                     0x33,
+                                     0x28,
+                                     0x01,
+                                     0xe1,
+                                     0x80,
+                                     0x53,
+                                     0x97,
+                                     0x23,
+                                     0x54,
+                                     0x40,
+                                     0x00,
+                                     0x01,
+                                     0x80,
+                                     0x08,
+                                     0x00,
+                                     0x80,
+                                     0x50,
+                                     0x00,
+                                     0xed,
+                                     0xb1,
+                                     0x51,
+                                     0x15,
+                                     0x58,
+                                     0xc7,
+                                     0x69,
+                                     0x03,
+                                     0x26,
+                                     0x35,
+                                     0xeb,
+                                     0x5a,
+                                     0x2d,
+                                     0x7a,
+                                     0x53,
+                                     0x24,
+                                     0x26,
+                                     0x20,
+                                     0xa6,
+                                     0x11,
+                                     0x07,
+                                     0x49,
+                                     0x76,
+                                     0xa3,
+                                     0xc7,
+                                     0x62,
+                                     0xf8,
+                                     0x03,
+                                     0x32,
+                                     0xb0,
+                                     0x98,
+                                     0x17,
+                                     0x3d,
+                                     0x80};
+
 constexpr uint8_t kFrame1WithHdrCllAndHdrMdcv[] = {
     OBU_TEMPORAL_DELIMITER, OBU_SEQUENCE_HEADER, OBU_METADATA_HDR_CLL,
     OBU_METADATA_HDR_MDCV, OBU_FRAME_1};
@@ -708,6 +764,196 @@ TEST_F(DecoderTest, MetadataObuWithFilmGrain) {
   status = decoder_->SignalEOS();
   EXPECT_EQ(status, kStatusOk);
   EXPECT_EQ(frames_in_use_, 0);
+}
+
+TEST_F(DecoderTest, TooManyFramesInTemporalUnit) {
+  std::vector<uint8_t> combined_frames(std::begin(kFrame1), std::end(kFrame1));
+  for (int i = 0; i < 32; ++i) {
+    combined_frames.insert(combined_frames.end(), std::begin(kFrame2),
+                           std::end(kFrame2));
+  }
+
+  for (const bool frame_parallel : {false, true}) {
+    for (const bool output_all_layers : {false, true}) {
+      decoder_.reset(new (std::nothrow) Decoder());
+      ASSERT_NE(decoder_, nullptr);
+      DecoderSettings settings = {};
+      settings.frame_parallel = frame_parallel;
+      settings.threads = frame_parallel ? 8 : 1;
+      settings.blocking_dequeue = true;
+      settings.output_all_layers = output_all_layers;
+      settings.get_frame_buffer = GetFrameBuffer;
+      settings.release_frame_buffer = ReleaseFrameBuffer;
+      settings.callback_private_data = this;
+      settings.release_input_buffer = ReleaseInputBuffer;
+      ASSERT_EQ(decoder_->Init(&settings), kStatusOk);
+
+      StatusCode status =
+          decoder_->EnqueueFrame(combined_frames.data(), combined_frames.size(),
+                                 0, combined_frames.data());
+      if (frame_parallel) {
+        EXPECT_EQ(status, kStatusBitstreamError);
+        // Subsequent calls must fail cleanly without hanging.
+        EXPECT_NE(decoder_->EnqueueFrame(kFrame1, sizeof(kFrame1), 0, nullptr),
+                  kStatusOk);
+        const DecoderBuffer* buffer = nullptr;
+        status = decoder_->DequeueFrame(&buffer);
+        EXPECT_TRUE(status == kStatusNothingToDequeue ||
+                    status == kStatusBitstreamError);
+      } else {
+        ASSERT_EQ(status, kStatusOk);
+        const DecoderBuffer* buffer = nullptr;
+        EXPECT_EQ(decoder_->DequeueFrame(&buffer), kStatusBitstreamError);
+      }
+
+      decoder_ = nullptr;
+      EXPECT_EQ(frames_in_use_, 0);
+    }
+  }
+}
+
+TEST_F(DecoderTest, MaxShownFramesAndTrailingNonFrameObus) {
+  std::vector<uint8_t> max_shown_frames(std::begin(kFrame1), std::end(kFrame1));
+  for (int i = 0; i < 31; ++i) {
+    max_shown_frames.insert(max_shown_frames.end(), std::begin(kFrame2),
+                            std::end(kFrame2));
+  }
+  std::vector<uint8_t> with_trailing_metadata = max_shown_frames;
+  constexpr uint8_t kTrailingMetadata[] = {OBU_METADATA_ITUT_T35};
+  with_trailing_metadata.insert(with_trailing_metadata.end(),
+                                std::begin(kTrailingMetadata),
+                                std::end(kTrailingMetadata));
+
+  for (const auto* input : {&max_shown_frames, &with_trailing_metadata}) {
+    for (const bool frame_parallel : {false, true}) {
+      for (const bool output_all_layers : {false, true}) {
+        decoder_.reset(new (std::nothrow) Decoder());
+        ASSERT_NE(decoder_, nullptr);
+        DecoderSettings settings = {};
+        settings.frame_parallel = frame_parallel;
+        settings.threads = frame_parallel ? 8 : 1;
+        settings.blocking_dequeue = true;
+        settings.output_all_layers = output_all_layers;
+        settings.get_frame_buffer = GetFrameBuffer;
+        settings.release_frame_buffer = ReleaseFrameBuffer;
+        settings.callback_private_data = this;
+        settings.release_input_buffer = ReleaseInputBuffer;
+        ASSERT_EQ(decoder_->Init(&settings), kStatusOk);
+
+        ASSERT_EQ(decoder_->EnqueueFrame(input->data(), input->size(), 0,
+                                         const_cast<uint8_t*>(input->data())),
+                  kStatusOk);
+        const int expected_outputs = output_all_layers ? 32 : 1;
+        for (int i = 0; i < expected_outputs; ++i) {
+          const DecoderBuffer* buffer = nullptr;
+          ASSERT_EQ(decoder_->DequeueFrame(&buffer), kStatusOk);
+          ASSERT_NE(buffer, nullptr);
+        }
+        const DecoderBuffer* buffer = nullptr;
+        EXPECT_EQ(decoder_->DequeueFrame(&buffer), kStatusNothingToDequeue);
+
+        decoder_ = nullptr;
+        EXPECT_EQ(frames_in_use_, 0);
+      }
+    }
+  }
+}
+
+TEST_F(DecoderTest, HiddenFramesInTemporalUnit) {
+  std::vector<uint8_t> at_limit(std::begin(kFrame1), std::end(kFrame1));
+  for (int i = 0; i < 63; ++i) {
+    at_limit.insert(at_limit.end(), std::begin(kHiddenFrame2),
+                    std::end(kHiddenFrame2));
+  }
+  std::vector<uint8_t> over_limit = at_limit;
+  over_limit.insert(over_limit.end(), std::begin(kHiddenFrame2),
+                    std::end(kHiddenFrame2));
+
+  for (const bool frame_parallel : {false, true}) {
+    decoder_.reset(new (std::nothrow) Decoder());
+    ASSERT_NE(decoder_, nullptr);
+    DecoderSettings settings = {};
+    settings.frame_parallel = frame_parallel;
+    settings.threads = frame_parallel ? 8 : 1;
+    settings.blocking_dequeue = true;
+    settings.get_frame_buffer = GetFrameBuffer;
+    settings.release_frame_buffer = ReleaseFrameBuffer;
+    settings.callback_private_data = this;
+    settings.release_input_buffer = ReleaseInputBuffer;
+    ASSERT_EQ(decoder_->Init(&settings), kStatusOk);
+
+    ASSERT_EQ(decoder_->EnqueueFrame(at_limit.data(), at_limit.size(), 0,
+                                     at_limit.data()),
+              kStatusOk);
+    const DecoderBuffer* buffer = nullptr;
+    ASSERT_EQ(decoder_->DequeueFrame(&buffer), kStatusOk);
+    ASSERT_NE(buffer, nullptr);
+
+    const StatusCode status = decoder_->EnqueueFrame(
+        over_limit.data(), over_limit.size(), 0, over_limit.data());
+    if (frame_parallel) {
+      EXPECT_EQ(status, kStatusUnimplemented);
+    } else {
+      ASSERT_EQ(status, kStatusOk);
+      EXPECT_EQ(decoder_->DequeueFrame(&buffer), kStatusUnimplemented);
+    }
+
+    decoder_ = nullptr;
+    EXPECT_EQ(frames_in_use_, 0);
+  }
+}
+
+TEST_F(DecoderTest, EnqueueFailureAfterPartialMultiLayerDequeue) {
+  std::vector<uint8_t> two_layers;
+  two_layers.insert(two_layers.end(), std::begin(kFrame1), std::end(kFrame1));
+  two_layers.insert(two_layers.end(), std::begin(kFrame2), std::end(kFrame2));
+
+  std::vector<uint8_t> too_many_frames;
+  too_many_frames.insert(too_many_frames.end(), std::begin(kFrame1),
+                         std::end(kFrame1));
+  for (int i = 0; i < 32; ++i) {
+    too_many_frames.insert(too_many_frames.end(), std::begin(kFrame2),
+                           std::end(kFrame2));
+  }
+
+  int release_count = 0;
+  auto count_release = [](void* callback_private_data,
+                          void* buffer_private_data) {
+    if (buffer_private_data != nullptr) {
+      ++(*static_cast<int*>(callback_private_data));
+    }
+  };
+
+  decoder_.reset(new (std::nothrow) Decoder());
+  ASSERT_NE(decoder_, nullptr);
+  DecoderSettings settings = {};
+  settings.frame_parallel = true;
+  settings.threads = 8;
+  settings.blocking_dequeue = true;
+  settings.output_all_layers = true;
+  settings.callback_private_data = &release_count;
+  settings.release_input_buffer = count_release;
+  ASSERT_EQ(decoder_->Init(&settings), kStatusOk);
+
+  ASSERT_EQ(decoder_->EnqueueFrame(two_layers.data(), two_layers.size(), 0,
+                                   two_layers.data()),
+            kStatusOk);
+  // Dequeue only the first of the two output layers so |two_layers| stays at
+  // the front of |temporal_units_| with its input buffer already released.
+  const DecoderBuffer* buffer = nullptr;
+  ASSERT_EQ(decoder_->DequeueFrame(&buffer), kStatusOk);
+  ASSERT_NE(buffer, nullptr);
+  EXPECT_EQ(release_count, 1);
+
+  // A subsequent EnqueueFrame() failure must not release |two_layers| again.
+  EXPECT_EQ(
+      decoder_->EnqueueFrame(too_many_frames.data(), too_many_frames.size(), 0,
+                             too_many_frames.data()),
+      kStatusBitstreamError);
+  EXPECT_EQ(release_count, 1);
+
+  decoder_ = nullptr;
+  EXPECT_EQ(release_count, 1);
 }
 
 class ParseOnlyTest : public testing::Test {

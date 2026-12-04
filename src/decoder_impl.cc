@@ -64,6 +64,37 @@ namespace {
 constexpr int kMaxBlockWidth4x4 = 32;
 constexpr int kMaxBlockHeight4x4 = 32;
 
+// libgav1 implementation limit on total frames (including hidden frames) in a
+// single temporal unit. The AV1 specification only bounds hidden frames via
+// Annex A level decode rates; 64 frames is well above any practical encoder's
+// alternate-reference pyramid (at most 8 shared reference slots across spatial
+// layers) while preventing DoS on malformed inputs.
+constexpr int kMaxFramesInTemporalUnit = 64;
+
+// Enforces per-temporal-unit frame limits after ParseOneFrame() produces a
+// frame header. Returns kStatusOk if within limits, kStatusBitstreamError if
+// shown frames exceed kMaxLayers (AV1 Section 7.5 allows at most one shown
+// frame per layer per temporal unit), or kStatusUnimplemented if total frames
+// exceed kMaxFramesInTemporalUnit.
+StatusCode CheckTemporalUnitFrameCount(const ObuFrameHeader& frame_header,
+                                       int* const frame_count,
+                                       int* const shown_frame_count) {
+  if ((frame_header.show_frame || frame_header.show_existing_frame) &&
+      ++(*shown_frame_count) > kMaxLayers) {
+    LIBGAV1_DLOG(
+        ERROR, "Number of shown frames in temporal unit exceeds maximum (%d).",
+        kMaxLayers);
+    return kStatusBitstreamError;
+  }
+  if (++(*frame_count) > kMaxFramesInTemporalUnit) {
+    LIBGAV1_DLOG(ERROR,
+                 "Number of frames in temporal unit exceeds maximum (%d).",
+                 kMaxFramesInTemporalUnit);
+    return kStatusUnimplemented;
+  }
+  return kStatusOk;
+}
+
 // Computes the bottom border size in pixels. If CDEF, loop restoration or
 // SuperRes is enabled, adds extra border pixels to facilitate those steps to
 // happen nearly in-place (a few extra rows instead of an entire frame buffer).
@@ -741,7 +772,8 @@ StatusCode DecoderImpl::EnqueueFrame(const uint8_t* data, size_t size,
     return kStatusTryAgain;
   }
   if (is_frame_parallel_) {
-    return ParseAndSchedule(data, size, user_private_data, buffer_private_data);
+    return SignalFailure(
+        ParseAndSchedule(data, size, user_private_data, buffer_private_data));
   }
   TemporalUnit temporal_unit(data, size, user_private_data,
                              buffer_private_data);
@@ -762,7 +794,9 @@ StatusCode DecoderImpl::SignalFailure(StatusCode status) {
   buffer_pool_.Abort();
   frame_thread_pool_ = nullptr;
   while (!temporal_units_.Empty()) {
-    if (settings_.release_input_buffer != nullptr) {
+    if (settings_.release_input_buffer != nullptr &&
+        !temporal_units_.Front().released_input_buffer) {
+      temporal_units_.Front().released_input_buffer = true;
       settings_.release_input_buffer(
           settings_.callback_private_data,
           temporal_units_.Front().buffer_private_data);
@@ -814,7 +848,9 @@ StatusCode DecoderImpl::DequeueFrame(const DecoderBuffer** out_ptr) {
       // holding on references to.
       output_frame_queue_.Clear();
     }
-    if (settings_.release_input_buffer != nullptr) {
+    if (settings_.release_input_buffer != nullptr &&
+        !temporal_unit.released_input_buffer) {
+      temporal_unit.released_input_buffer = true;
       settings_.release_input_buffer(settings_.callback_private_data,
                                      temporal_unit.buffer_private_data);
     }
@@ -892,6 +928,8 @@ StatusCode DecoderImpl::ParseAndSchedule(const uint8_t* data, size_t size,
   }
   StatusCode status;
   int position_in_temporal_unit = 0;
+  int frame_count = 0;
+  int shown_frame_count = 0;
   while (obu->HasData()) {
     RefCountedBufferPtr current_frame;
     status = obu->ParseOneFrame(&current_frame);
@@ -930,6 +968,11 @@ StatusCode DecoderImpl::ParseAndSchedule(const uint8_t* data, size_t size,
     // all the layers are outside the current operating point.
     if (current_frame == nullptr) {
       continue;
+    }
+    status = CheckTemporalUnitFrameCount(obu->frame_header(), &frame_count,
+                                         &shown_frame_count);
+    if (status != kStatusOk) {
+      return status;
     }
     // Note that we cannot set EncodedFrame.temporal_unit here. It will be set
     // in the code below after |temporal_unit| is std::move'd into the
@@ -1056,6 +1099,11 @@ StatusCode DecoderImpl::DecodeFrame(EncodedFrame* const encoded_frame) {
     assert(temporal_unit.output_layer_count == 1);
     --temporal_unit.output_layer_count;
   }
+  if (temporal_unit.output_layer_count >= kMaxLayers) {
+    LIBGAV1_DLOG(ERROR, "Number of output layers exceeds maximum (%d).",
+                 kMaxLayers);
+    return kStatusBitstreamError;
+  }
   temporal_unit.has_displayable_frame = true;
   temporal_unit.output_layers[temporal_unit.output_layer_count].frame =
       std::move(film_grain_frame);
@@ -1094,6 +1142,8 @@ StatusCode DecoderImpl::DecodeTemporalUnit(const TemporalUnit& temporal_unit,
   FrameScratchBufferReleaser frame_scratch_buffer_releaser(
       &frame_scratch_buffer_pool_, &frame_scratch_buffer);
 
+  int frame_count = 0;
+  int shown_frame_count = 0;
   while (obu->HasData()) {
     RefCountedBufferPtr current_frame;
     status = obu->ParseOneFrame(&current_frame);
@@ -1127,6 +1177,14 @@ StatusCode DecoderImpl::DecodeTemporalUnit(const TemporalUnit& temporal_unit,
         return kStatusUnknownError;
       }
     }
+    if (current_frame == nullptr) {
+      continue;
+    }
+    status = CheckTemporalUnitFrameCount(obu->frame_header(), &frame_count,
+                                         &shown_frame_count);
+    if (status != kStatusOk) {
+      return status;
+    }
     if (!obu->frame_header().show_existing_frame) {
       if (obu->tile_buffers().empty()) {
         // This means that the last call to ParseOneFrame() did not actually
@@ -1158,6 +1216,11 @@ StatusCode DecoderImpl::DecodeTemporalUnit(const TemporalUnit& temporal_unit,
         output_frame_queue_.Pop();
       }
       if (!settings_.parse_only) {
+        if (output_frame_queue_.Full()) {
+          LIBGAV1_DLOG(ERROR, "Number of output layers exceeds maximum (%d).",
+                       kMaxLayers);
+          return kStatusBitstreamError;
+        }
         RefCountedBufferPtr film_grain_frame;
         status = ApplyFilmGrain(
             obu->sequence_header(), obu->frame_header(), current_frame,
